@@ -1,6 +1,7 @@
 {
+  "browserslistConfigFile": false,
   "presets": [
-    ["@babel/preset-env", { "targets": { "node": "18" }, "modules": false }],
+    ["@babel/preset-env", { "targets": { "node": "18" }, "modules": false, "ignoreBrowserslistConfig": true }],
     ["@babel/preset-react", { "runtime": "automatic" }]
   ]
 }

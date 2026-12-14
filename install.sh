@@ -23,24 +23,46 @@ BIN_PATH="/usr/local/bin/lock-dock"
 
 echo "  Installing to ${CYN}${INSTALL_DIR}${RST}…"
 rm -rf "$INSTALL_DIR"
-mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/dist"
+mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/dist" "$INSTALL_DIR/native"
 
-cp -r "$SCRIPT_DIR/node_modules" "$INSTALL_DIR/"
-cp -r "$SCRIPT_DIR/dist"         "$INSTALL_DIR/"
-cp    "$SCRIPT_DIR/index.js"     "$INSTALL_DIR/"
-cp    "$SCRIPT_DIR/package.json" "$INSTALL_DIR/"
+if [[ ! -f "$SCRIPT_DIR/dist/index.js" ]]; then
+  echo "  Building dist/index.js…"
+  (cd "$SCRIPT_DIR" && npm install && npm run build)
+fi
+
+cp    "$SCRIPT_DIR/dist/index.js"    "$INSTALL_DIR/dist/index.js"
+if [[ -f "$SCRIPT_DIR/dist/dock-helper" ]]; then
+  cp  "$SCRIPT_DIR/dist/dock-helper" "$INSTALL_DIR/dist/dock-helper"
+  chmod +x "$INSTALL_DIR/dist/dock-helper"
+elif command -v swiftc &>/dev/null && [[ -f "$SCRIPT_DIR/native/dock-helper.swift" ]]; then
+  swiftc -O -module-cache-path /tmp/swift-module-cache "$SCRIPT_DIR/native/dock-helper.swift" -o "$INSTALL_DIR/dist/dock-helper" || true
+fi
+[[ -f "$SCRIPT_DIR/native/dock-helper.swift" ]] && cp "$SCRIPT_DIR/native/dock-helper.swift" "$INSTALL_DIR/native/"
+cp    "$SCRIPT_DIR/index.js"         "$INSTALL_DIR/"
+cp    "$SCRIPT_DIR/package.json"     "$INSTALL_DIR/"
 cp    "$SCRIPT_DIR/bin/lock-dock.js" "$INSTALL_DIR/bin/"
-echo "  ${GRN}Files copied ✔${RST}"
+chmod +x "$INSTALL_DIR/bin/lock-dock.js"
+
+if [[ -d "$SCRIPT_DIR/node_modules" ]]; then
+  cp -r "$SCRIPT_DIR/node_modules" "$INSTALL_DIR/"
+else
+  [[ -f "$SCRIPT_DIR/package-lock.json" ]] && cp "$SCRIPT_DIR/package-lock.json" "$INSTALL_DIR/"
+  echo "  Installing dependencies…"
+  (cd "$INSTALL_DIR" && npm install --omit=dev --silent 2>/dev/null || npm install --omit=dev 2>&1 | tail -3)
+fi
+echo "  ${GRN}Files installed ✔${RST}"
 
 echo "  Linking command…"
 LAUNCHER="#!/usr/bin/env bash
 exec node \"${INSTALL_DIR}/dist/index.js\" \"\$@\""
+BIN_DIR="$(dirname "$BIN_PATH")"
 
-if printf '%s\n' "$LAUNCHER" > "$BIN_PATH" 2>/dev/null; then
+if mkdir -p "$BIN_DIR" 2>/dev/null && printf '%s\n' "$LAUNCHER" > "$BIN_PATH" 2>/dev/null; then
   chmod +x "$BIN_PATH"
   echo "  ${GRN}✔ lock-dock → ${BIN_PATH}${RST}"
 else
-  echo "  ${YLW}⚠  Needs sudo to write to /usr/local/bin…${RST}"
+  echo "  ${YLW}⚠  Needs sudo to write to ${BIN_DIR}…${RST}"
+  sudo mkdir -p "$BIN_DIR"
   echo "$LAUNCHER" | sudo tee "$BIN_PATH" > /dev/null
   sudo chmod +x "$BIN_PATH"
   echo "  ${GRN}✔ lock-dock → ${BIN_PATH}${RST}"

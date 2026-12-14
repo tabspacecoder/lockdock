@@ -50,15 +50,19 @@ fi
 echo "  Downloading from ${CYN}github.com/${REPO}${RST}…"
 
 rm -rf "$INSTALL_DIR"
-mkdir -p "$INSTALL_DIR/dist" "$INSTALL_DIR/bin"
+mkdir -p "$INSTALL_DIR/dist" "$INSTALL_DIR/bin" "$INSTALL_DIR/native"
 
 # Core files
-$FETCH "${RAW}/dist/index.js"        > "$INSTALL_DIR/dist/index.js"
-$FETCH "${RAW}/index.js"             > "$INSTALL_DIR/index.js"
-$FETCH "${RAW}/package.json"         > "$INSTALL_DIR/package.json"
-$FETCH "${RAW}/babel.config.json"    > "$INSTALL_DIR/babel.config.json"
-$FETCH "${RAW}/bin/lock-dock.js"     > "$INSTALL_DIR/bin/lock-dock.js"
+$FETCH "${RAW}/dist/index.js"            > "$INSTALL_DIR/dist/index.js"
+$FETCH "${RAW}/index.js"                 > "$INSTALL_DIR/index.js"
+$FETCH "${RAW}/package.json"             > "$INSTALL_DIR/package.json"
+$FETCH "${RAW}/babel.config.json"        > "$INSTALL_DIR/babel.config.json"
+$FETCH "${RAW}/bin/lock-dock.js"         > "$INSTALL_DIR/bin/lock-dock.js"
+$FETCH "${RAW}/native/dock-helper.swift" > "$INSTALL_DIR/native/dock-helper.swift" 2>/dev/null || true
 chmod +x "$INSTALL_DIR/bin/lock-dock.js"
+if command -v swiftc &>/dev/null && [[ -s "$INSTALL_DIR/native/dock-helper.swift" ]]; then
+  swiftc -O -module-cache-path /tmp/swift-module-cache "$INSTALL_DIR/native/dock-helper.swift" -o "$INSTALL_DIR/dist/dock-helper" 2>/dev/null || true
+fi
 echo "  ${GRN}Files downloaded ✔${RST}"
 
 # ── Dependencies ──────────────────────────────────────────
@@ -70,7 +74,9 @@ echo "  ${GRN}Dependencies installed ✔${RST}"
 # ── Global command ────────────────────────────────────────
 echo "  Linking ${BLD}lock-dock${RST} command…"
 
+BIN_DIR="$(dirname "$BIN_PATH")"
 write_launcher() {
+  mkdir -p "$BIN_DIR"
   printf '#!/usr/bin/env bash\nexec node "%s/dist/index.js" "$@"\n' "$INSTALL_DIR" > "$BIN_PATH"
   chmod +x "$BIN_PATH"
 }
@@ -78,8 +84,8 @@ write_launcher() {
 if write_launcher 2>/dev/null; then
   echo "  ${GRN}✔ lock-dock → ${BIN_PATH}${RST}"
 else
-  echo "  ${YLW}⚠  Needs sudo to write to /usr/local/bin…${RST}"
-  sudo bash -c "printf '#!/usr/bin/env bash\nexec node \"%s/dist/index.js\" \"\$@\"\n' '$INSTALL_DIR' > '$BIN_PATH' && chmod +x '$BIN_PATH'"
+  echo "  ${YLW}⚠  Needs sudo to write to ${BIN_DIR}…${RST}"
+  sudo bash -c "mkdir -p '$BIN_DIR' && printf '#!/usr/bin/env bash\nexec node \"%s/dist/index.js\" \"\$@\"\n' '$INSTALL_DIR' > '$BIN_PATH' && chmod +x '$BIN_PATH'"
   echo "  ${GRN}✔ lock-dock → ${BIN_PATH}${RST}"
 fi
 

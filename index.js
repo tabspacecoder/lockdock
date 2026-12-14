@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 import React, { useState, useCallback } from 'react';
 import { render, Box, Text, useApp, useInput } from 'ink';
-import { execSync, spawnSync } from 'child_process';
+import { execSync, execFileSync, spawn } from 'child_process';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
 
 // ─── macOS guard ─────────────────────────────────────────────
 if (process.platform !== 'darwin') {
@@ -9,76 +12,98 @@ if (process.platform !== 'darwin') {
   process.exit(1);
 }
 
-// ─── How macOS moves the Dock ─────────────────────────────────
+// ─── Display detection, Dock relocation & event-tap lock ────
 //
-// macOS moves the Dock to whichever screen the mouse cursor
-// "pushes against" the bottom edge of. There is no public API,
-// no defaults key, and no private API that reliably does this.
-//
-// The correct approach is to SIMULATE the mouse gesture:
-//   1. Move cursor to the bottom centre of the target screen
-//   2. Keep nudging it downward past the edge
-//   3. macOS detects this and moves the Dock
-//   4. Restore the cursor to its original position
-//
-// Key insight: CGEvent uses CGDisplayBounds coordinates (top-left
-// origin, Y increases downward). The BOTTOM of a screen in CG
-// coordinates is: bounds.origin.y + bounds.height
+// Primary engine: native Swift helper (`dist/dock-helper`) using
+// CoreGraphics CGEventTap, synthetic mouseMoved relocation, and
+// AXUIElement Dock introspection.
+// Fallback: JXA via `osascript -l JavaScript` (CGWarpMouseCursorPosition).
 
-// Write a Swift script to a temp file and run it
-function runSwift(code) {
-  const tmp = '/tmp/_lockdock_' + Date.now() + '.swift';
-  require('fs').writeFileSync(tmp, code);
-  try {
-    const result = execSync(`swift "${tmp}"`, {
-      encoding: 'utf8',
-      timeout: 20000,
-      env: { ...process.env, PATH: '/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin' }
-    });
-    return result.trim();
-  } finally {
-    try { require('fs').unlinkSync(tmp); } catch {}
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT_DIR = path.basename(__dirname) === 'dist' ? path.dirname(__dirname) : __dirname;
+const HELPER_BIN = path.join(ROOT_DIR, 'dist', 'dock-helper');
+const HELPER_SRC = path.join(ROOT_DIR, 'native', 'dock-helper.swift');
+let helperBuildAttempted = false;
+
+function getHelperPath() {
+  if (fs.existsSync(HELPER_BIN)) return HELPER_BIN;
+  if (!helperBuildAttempted && fs.existsSync(HELPER_SRC)) {
+    helperBuildAttempted = true;
+    try {
+      fs.mkdirSync(path.dirname(HELPER_BIN), { recursive: true });
+      execFileSync('swiftc', [
+        '-O',
+        '-module-cache-path', '/tmp/swift-module-cache',
+        HELPER_SRC,
+        '-o', HELPER_BIN,
+      ], { encoding: 'utf8', timeout: 30000, stdio: 'pipe' });
+      if (fs.existsSync(HELPER_BIN)) return HELPER_BIN;
+    } catch {}
   }
+  return null;
 }
 
-function getDisplays() {
+function runHelper(args) {
+  const helper = getHelperPath();
+  if (!helper) return null;
+  return execFileSync(helper, args, { encoding: 'utf8', timeout: 15000 }).trim();
+}
+
+function runJXA(code) {
+  return execFileSync('osascript', ['-l', 'JavaScript', '-e', code], {
+    encoding: 'utf8',
+    timeout: 15000,
+  }).trim();
+}
+
+function getDisplaysJXA() {
+  // Get screen info via JXA ObjC bridge - no compilation needed
   const code = `
-import Cocoa
-import CoreGraphics
-
-let screens = NSScreen.screens
-for (i, screen) in screens.enumerated() {
-    let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as! CGDirectDisplayID
-    let bounds = CGDisplayBounds(id)
-    let isPrimary = (id == CGMainDisplayID())
-    let name = screen.localizedName
-    let w = Int(screen.frame.width)
-    let h = Int(screen.frame.height)
-    // CG bounds (top-left origin, Y down)
-    let bx = Int(bounds.origin.x)
-    let by = Int(bounds.origin.y)
-    let bw = Int(bounds.width)
-    let bh = Int(bounds.height)
-    print("\\(id)|\\(name)|\\(w)x\\(h)|\\(isPrimary ? "1" : "0")|\\(bx)|\\(by)|\\(bw)|\\(bh)")
+ObjC.import('AppKit');
+ObjC.import('CoreGraphics');
+var screens = $.NSScreen.screens;
+var out = [];
+for (var i = 0; i < screens.count; i++) {
+  var s = screens.objectAtIndex(i);
+  var num = s.deviceDescription.objectForKey('NSScreenNumber');
+  if (!num) continue;
+  var id = num.intValue;
+  var f = s.frame;
+  var b = $.CGDisplayBounds(id);
+  var isMain = (id === $.CGMainDisplayID());
+  var name = s.localizedName ? s.localizedName.js : ('Display ' + (i + 1));
+  var isRetina = s.backingScaleFactor >= 2;
+  out.push([id, name.replace(/\\|/g, ' '), Math.round(f.size.width) + 'x' + Math.round(f.size.height),
+            isMain ? '1' : '0',
+            Math.round(b.origin.x), Math.round(b.origin.y),
+            Math.round(b.size.width), Math.round(b.size.height),
+            isRetina ? '1' : '0'].join('|'));
 }
+out.join('\\n');
 `;
   try {
-    const raw = runSwift(code);
+    const raw = runJXA(code);
     return raw.split('\n').filter(Boolean).map((line, idx) => {
       const p = line.split('|');
+      const intOrNull = v => {
+        const n = parseInt(v, 10);
+        return Number.isFinite(n) ? n : null;
+      };
       return {
-        id:         parseInt(p[0], 10),
-        name:       p[1] ?? `Display ${idx + 1}`,
-        resolution: p[2] ?? '?',
+        id:         intOrNull(p[0]),
+        uuid:       null,
+        name:       p[1] || `Display ${idx + 1}`,
+        resolution: p[2] || '?',
         isPrimary:  p[3] === '1',
-        cgX:        parseInt(p[4], 10),
-        cgY:        parseInt(p[5], 10),
-        cgW:        parseInt(p[6], 10),
-        cgH:        parseInt(p[7], 10),
+        cgX:        intOrNull(p[4]),
+        cgY:        intOrNull(p[5]),
+        cgW:        intOrNull(p[6]),
+        cgH:        intOrNull(p[7]),
+        retina:     p[8] === '1',
       };
     });
-  } catch (e) {
-    // Swift failed — fall back to system_profiler (display info only)
+  } catch {
+    // Fallback: system_profiler
     try {
       const raw = execSync('system_profiler SPDisplaysDataType -json 2>/dev/null', {
         encoding: 'utf8', timeout: 8000
@@ -87,11 +112,15 @@ for (i, screen) in screens.enumerated() {
       const displays = [];
       for (const gpu of data.SPDisplaysDataType ?? []) {
         for (const mon of gpu.spdisplays_ndrvs ?? []) {
+          const res = mon.spdisplays_resolution ?? '?';
           displays.push({
             id: null,
+            uuid: null,
             name:       mon._name ?? 'Unknown Display',
-            resolution: mon.spdisplays_resolution ?? '?',
+            resolution: res,
             isPrimary:  mon.spdisplays_main === 'spdisplays_yes',
+            cgX: null, cgY: null, cgW: null, cgH: null,
+            retina:     mon.spdisplays_retina === 'spdisplays_yes' || String(res).toLowerCase().includes('retina'),
           });
         }
       }
@@ -100,76 +129,165 @@ for (i, screen) in screens.enumerated() {
   }
 }
 
-function getCurrentPin() {
+function getDockStatus() {
   try {
-    const displays = getDisplays();
-    const primary = displays.find(d => d.isPrimary);
-    return primary ? primary.name : null;
-  } catch { return null; }
+    const raw = runHelper(['status']);
+    if (raw) {
+      const data = JSON.parse(raw);
+      return {
+        hasHelper: true,
+        hasAccessibility: Boolean(data.hasAccessibility),
+        dockPosition: data.dockPosition || 'bottom',
+        currentDockDisplayId: data.currentDockDisplayId ?? null,
+        currentDockDisplayName: data.currentDockDisplayName ?? null,
+        lockActive: Boolean(data.lockActive),
+        lockState: data.lockState ?? null,
+        displays: Array.isArray(data.displays) ? data.displays : [],
+      };
+    }
+  } catch {}
+
+  const displays = getDisplaysJXA();
+  const primary = displays.find(d => d.isPrimary);
+  return {
+    hasHelper: false,
+    hasAccessibility: false,
+    dockPosition: 'bottom',
+    currentDockDisplayId: primary?.id ?? null,
+    currentDockDisplayName: primary?.name ?? null,
+    lockActive: false,
+    lockState: null,
+    displays,
+  };
 }
 
-function setDockDisplay(display) {
-  if (display.cgX == null || display.cgW == null) {
-    throw new Error('Cannot get display coordinates. Make sure Xcode Command Line Tools are installed:\n  xcode-select --install');
+function getDisplays() {
+  return getDockStatus().displays;
+}
+
+function getCurrentPin() {
+  const st = getDockStatus();
+  if (st.lockActive && st.lockState?.displayName) {
+    return st.lockState.displayName;
+  }
+  return null;
+}
+
+function moveDockJXA(display) {
+  if (
+    !display ||
+    !Number.isFinite(display.cgX) ||
+    !Number.isFinite(display.cgY) ||
+    !Number.isFinite(display.cgW) ||
+    !Number.isFinite(display.cgH)
+  ) {
+    throw new Error('Could not get display coordinates via JXA (osascript).');
   }
 
-  // Centre-bottom of target screen in CG coordinates
-  const centreX = display.cgX + Math.floor(display.cgW / 2);
-  // In CG coords: Y increases downward. Bottom of screen = cgY + cgH.
-  // We move to just inside the bottom, then past it.
-  const insideY = display.cgY + display.cgH - 2;  // 2px from bottom
-  const outsideY = display.cgY + display.cgH + 20; // 20px past bottom edge
+  // Centre-bottom of target screen in CG coordinates (top-left origin, Y down)
+  const cx   = display.cgX + Math.floor(display.cgW / 2);
+  const inY  = display.cgY + display.cgH - 2;   // 2px inside bottom edge
+  const outY = display.cgY + display.cgH + 20;  // 20px past bottom edge
 
+  // Use JXA + ObjC to warp the cursor — CGEventCreateMouseEvent is not
+  // bridged to JXA, so we rely on CGWarpMouseCursorPosition alone.
+  // macOS detects the cursor push past the bottom edge and moves the Dock.
   const code = `
-import Cocoa
-import CoreGraphics
+ObjC.import('AppKit');
+ObjC.import('CoreGraphics');
 
-func warp(_ x: CGFloat, _ y: CGFloat) {
-    // CGWarpMouseCursorPosition moves the cursor without generating events
-    // CGDisplayMoveCursorToPoint also works
-    let pt = CGPoint(x: x, y: y)
-    CGWarpMouseCursorPosition(pt)
-    // Also post a real mouse-moved event so the Dock notices
-    if let src = CGEventSource(stateID: .combinedSessionState) {
-        let ev = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)
-        ev?.post(tap: .cghidEventTap)
-    }
-    Thread.sleep(forTimeInterval: 0.08)
+function warp(x, y) {
+  $.CGWarpMouseCursorPosition({x: x, y: y});
+  $.CGAssociateMouseAndMouseCursorPosition(true);
+  delay(0.08);
 }
 
-// Save current position
-let saved = NSEvent.mouseLocation
-// NSEvent uses bottom-left origin; convert to CG (top-left) coords
-let screenH = CGDisplayBounds(CGMainDisplayID()).height
-let savedCG = CGPoint(x: saved.x, y: screenH - saved.y)
+// Save cursor position (NSEvent uses bottom-left origin)
+var saved = $.NSEvent.mouseLocation;
+var mainH = $.CGDisplayBounds($.CGMainDisplayID()).size.height;
+var savedX = saved.x;
+var savedY = mainH - saved.y;
 
-// Move to bottom-centre of target screen, inside edge
-warp(${centreX}, ${insideY})
-// Nudge past the bottom edge — this triggers the Dock to move
-warp(${centreX}, ${outsideY})
-Thread.sleep(forTimeInterval: 0.4)
-// Move back inside so Dock settles
-warp(${centreX}, ${insideY})
-Thread.sleep(forTimeInterval: 0.3)
-
-// Restore original cursor position
-warp(savedCG.x, savedCG.y)
+// Move to inside bottom edge of target screen
+warp(${cx}, ${inY});
+// Nudge past the edge — triggers Dock move
+warp(${cx}, ${outY});
+delay(0.4);
+// Settle
+warp(${cx}, ${inY});
+delay(0.3);
+// Restore cursor
+warp(savedX, savedY);
+"done";
 `;
 
-  runSwift(code);
+  runJXA(code);
+}
+
+function moveDockDisplayOnce(display) {
+  if (!display) throw new Error('No display selected.');
+  const helper = getHelperPath();
+  if (helper) {
+    const target = display.uuid || (display.id != null ? String(display.id) : display.name);
+    runHelper(['move', target]);
+    return;
+  }
+  moveDockJXA(display);
+}
+
+function lockDockDisplay(display) {
+  if (!display) throw new Error('No display selected.');
+  const helper = getHelperPath();
+  if (!helper) {
+    moveDockJXA(display);
+    return { mode: 'moved', name: display.name };
+  }
+
+  try {
+    execFileSync(helper, ['check-ax'], { encoding: 'utf8', stdio: 'pipe' });
+  } catch {
+    try {
+      execFileSync(helper, ['check-ax', '--prompt'], { encoding: 'utf8', stdio: 'pipe' });
+    } catch {}
+    throw new Error('Lock Dock needs Accessibility permission to lock the Dock to a display.');
+  }
+
+  const target = display.uuid || (display.id != null ? String(display.id) : display.name);
+  const child = spawn(helper, ['lock', target], {
+    detached: true,
+    stdio: 'ignore',
+  });
+  child.unref();
+
+  // Wait briefly for the daemon to install its event tap and write state
+  const deadline = Date.now() + 1200;
+  while (Date.now() < deadline) {
+    const st = getDockStatus();
+    if (st.lockActive) {
+      return { mode: 'locked', name: st.lockState?.displayName || display.name };
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+  }
+  throw new Error('Could not start Dock lock (verify Accessibility permission).');
 }
 
 function resetDockPin() {
-  try {
-    const displays = getDisplays();
-    // Prefer built-in MacBook screen, else first display
-    const target = displays.find(d =>
-      d.name?.toLowerCase().includes('built-in') ||
-      d.name?.toLowerCase().includes('retina') ||
-      d.name?.toLowerCase().includes('macbook')
-    ) ?? displays[0];
-    if (target) setDockDisplay(target);
-  } catch {}
+  const helper = getHelperPath();
+  if (helper) {
+    try { runHelper(['unlock']); } catch {}
+  }
+
+  const displays = getDisplays();
+  if (displays.length === 0) {
+    throw new Error('No displays detected.');
+  }
+  const target = displays.find(d =>
+    d.name?.toLowerCase().includes('built-in') ||
+    d.name?.toLowerCase().includes('retina') ||
+    d.name?.toLowerCase().includes('macbook')
+  ) ?? displays.find(d => d.isPrimary) ?? displays[0];
+  moveDockDisplayOnce(target);
+  return target.name;
 }
 
 
@@ -204,10 +322,10 @@ const Header = () => (
 
 const PinStatus = ({ pin }) => (
   <Box marginTop={1}>
-    <Text color={C.dim}>  Dock on: </Text>
+    <Text color={C.dim}>  Dock lock: </Text>
     {pin
       ? <Text color={C.green} bold>{pin}</Text>
-      : <Text color={C.muted} italic>primary display (default)</Text>
+      : <Text color={C.muted} italic>unlocked (follows cursor)</Text>
     }
   </Box>
 );
@@ -273,10 +391,13 @@ function HomeScreen({ onSelect, pin }) {
 
 // ─── LIST SCREEN ─────────────────────────────────────────────
 function ListScreen({ onBack }) {
-  const [displays] = useState(() => getDisplays());
+  const [status] = useState(() => getDockStatus());
+  const { displays, lockActive, lockState, currentDockDisplayId } = status;
+  const { exit } = useApp();
 
-  useInput((_, key) => {
+  useInput((input, key) => {
     if (key.escape || key.return) onBack();
+    if (input === 'q') exit();
   });
 
   return (
@@ -285,20 +406,26 @@ function ListScreen({ onBack }) {
       <Divider />
       {displays.length === 0
         ? <Box marginTop={1}><Text color={C.yellow}>  No displays found.</Text></Box>
-        : displays.map((d, i) => (
-            <Box key={i} flexDirection="column" marginTop={1} paddingLeft={1}>
-              <Box>
-                <Text color={C.blue} bold>  [{i + 1}] </Text>
-                <Text color={C.white} bold>{d.name}</Text>
-                {d.isPrimary && <Text color={C.green} bold>  ★ primary</Text>}
-                {d.retina    && <Text color={C.muted}>  Retina</Text>}
+        : displays.map((d, i) => {
+            const isLocked = lockActive && lockState?.displayId === d.id;
+            const hasDock = currentDockDisplayId != null && currentDockDisplayId === d.id;
+            return (
+              <Box key={i} flexDirection="column" marginTop={1} paddingLeft={1}>
+                <Box>
+                  <Text color={C.blue} bold>  [{i + 1}] </Text>
+                  <Text color={C.white} bold>{d.name}</Text>
+                  {d.isPrimary && <Text color={C.green} bold>  ★ primary</Text>}
+                  {d.retina    && <Text color={C.muted}>  Retina</Text>}
+                  {isLocked    && <Text color={C.accent} bold>  ● locked</Text>}
+                  {!isLocked && hasDock && <Text color={C.blue}>  ● dock</Text>}
+                </Box>
+                <Text color={C.muted}>{'       '}{d.resolution}</Text>
               </Box>
-              <Text color={C.muted}>{'       '}{d.resolution}</Text>
-            </Box>
-          ))
+            );
+          })
       }
       <Box marginTop={1}><Divider /></Box>
-      <Keys keys={['↵ / esc  back']} />
+      <Keys keys={['↵ / esc  back', 'q quit']} />
     </Box>
   );
 }
@@ -308,62 +435,91 @@ function SetScreen({ onBack, onSuccess }) {
   const [displays]  = useState(() => getDisplays());
   const [cursor, setCursor] = useState(0);
   const [done,   setDone]   = useState(null);
+  const [pendingDisplay, setPendingDisplay] = useState(null);
+  const { exit } = useApp();
 
   useInput((input, key) => {
-    if (done) { if (key.return || key.escape) onBack(); return; }
+    if (input === 'q') { exit(); return; }
+    if (done) {
+      if (done.needsPermission && (input === 'm' || input === 'M') && pendingDisplay) {
+        try {
+          moveDockDisplayOnce(pendingDisplay);
+          setDone({ ok: true, mode: 'moved', name: pendingDisplay.name });
+        } catch (e) {
+          setDone({ ok: false, needsPermission: false, message: e.message });
+        }
+        return;
+      }
+      if (key.return || key.escape) onBack();
+      return;
+    }
     if (key.escape) { onBack(); return; }
+    if (displays.length === 0) return;
     if (key.upArrow)   setCursor(c => Math.max(0, c - 1));
     if (key.downArrow) setCursor(c => Math.min(displays.length - 1, c + 1));
     if (key.return || input === ' ') {
       const chosen = displays[cursor];
+      if (!chosen) return;
+      setPendingDisplay(chosen);
       try {
-        setDockDisplay(chosen);
-        setDone(chosen.name);
-        onSuccess(chosen.name);
+        const res = lockDockDisplay(chosen);
+        setDone({ ok: true, mode: res.mode, name: res.name });
+        onSuccess(res.mode === 'locked' ? res.name : null);
       } catch (e) {
-        setDone('ERROR: ' + e.message);
+        const msg = e.message || String(e);
+        const needsPermission = msg.includes('not a trusted') || msg.includes('Accessibility') || msg.includes('permission');
+        setDone({ ok: false, needsPermission, message: msg });
       }
     }
   });
 
   if (done) {
-    const isError = done.startsWith('ERROR:');
-    const needsXcode = done.includes('xcode-select') || done.includes('coordinates');
     return (
       <Box flexDirection="column" paddingLeft={2}>
-        {isError ? (
+        {!done.ok ? (
           <>
-            <Box marginBottom={1}><Text bold color={C.yellow}>  ⚠ Could not switch Dock</Text></Box>
+            <Box marginBottom={1}><Text bold color={C.yellow}>  ⚠ Could not lock Dock</Text></Box>
             <Box paddingLeft={2} flexDirection="column">
-              {needsXcode ? (
+              {done.needsPermission ? (
                 <>
-                  <Text color={C.white}>Lock Dock needs Xcode Command Line Tools.</Text>
+                  <Text color={C.white}>Lock Dock needs Accessibility permission.</Text>
                   <Box marginTop={1}>
-                    <Text color={C.muted}>Install them and try again:</Text>
+                    <Text color={C.muted}>Go to: System Settings → Privacy & Security</Text>
                   </Box>
-                  <Box marginTop={1} paddingLeft={1}>
-                    <Text color={C.green}>xcode-select --install</Text>
+                  <Box marginTop={1}>
+                    <Text color={C.muted}>→ Accessibility → enable your Terminal app</Text>
+                  </Box>
+                  <Box marginTop={1}>
+                    <Text color={C.blue}>Press [m] to move Dock once without locking.</Text>
                   </Box>
                 </>
               ) : (
-                <Text color={C.muted}>{done.replace('ERROR: ', '')}</Text>
+                <Text color={C.muted}>{done.message}</Text>
               )}
             </Box>
           </>
         ) : (
           <>
-            <Box marginBottom={1}><Text bold color={C.green}>  ✔ Dock moved!</Text></Box>
+            <Box marginBottom={1}>
+              <Text bold color={C.green}>
+                {done.mode === 'locked' ? '  ✔ Dock locked!' : '  ✔ Dock moved!'}
+              </Text>
+            </Box>
             <Box paddingLeft={2}>
-              <Text color={C.white}>Now on </Text>
-              <Text color={C.accent} bold>{done}</Text>
+              <Text color={C.white}>{done.mode === 'locked' ? 'Anchored to ' : 'Now on '}</Text>
+              <Text color={C.accent} bold>{done.name}</Text>
             </Box>
             <Box marginTop={1} paddingLeft={2}>
-              <Text color={C.muted}>The Dock is now on this display.</Text>
+              <Text color={C.muted}>
+                {done.mode === 'locked'
+                  ? 'Background edge-lock is active. Use Reset / Unpin to unlock.'
+                  : 'The Dock moved to this display.'}
+              </Text>
             </Box>
           </>
         )}
         <Box marginTop={1}><Divider /></Box>
-        <Keys keys={['↵ / esc  back']} />
+        <Keys keys={done.needsPermission ? ['m move once', '↵ / esc  back'] : ['↵ / esc  back']} />
       </Box>
     );
   }
@@ -398,32 +554,45 @@ function SetScreen({ onBack, onSuccess }) {
 
 // ─── RESET SCREEN ────────────────────────────────────────────
 function ResetScreen({ onBack, onReset }) {
-  const [done, setDone] = useState(false);
+  const [result, setResult] = useState(null);
+  const { exit } = useApp();
 
   useInput((input, key) => {
-    if (done) { if (key.return || key.escape) onBack(); return; }
+    if (input === 'q') { exit(); return; }
+    if (result) { if (key.return || key.escape) onBack(); return; }
     if (input === 'y' || input === 'Y') {
-      resetDockPin();
-      onReset();
-      setDone(true);
+      try {
+        const targetName = resetDockPin();
+        onReset();
+        setResult({ ok: true, targetName });
+      } catch (e) {
+        setResult({ ok: false, error: e.message });
+      }
     }
     if (input === 'n' || input === 'N' || key.escape) onBack();
   });
 
-  if (done) return (
+  if (result) return (
     <Box flexDirection="column" paddingLeft={2}>
-      <Text bold color={C.green}>  ✔ Done. Dock moved to built-in display.</Text>
+      {result.ok ? (
+        <Text bold color={C.green}>  ✔ Unlocked. Dock follows cursor (moved to {result.targetName}).</Text>
+      ) : (
+        <Box flexDirection="column">
+          <Text bold color={C.yellow}>  ⚠ Could not reset Dock</Text>
+          <Text color={C.muted}>  {result.error}</Text>
+        </Box>
+      )}
       <Box marginTop={1}><Divider /></Box>
-      <Keys keys={['↵  back']} />
+      <Keys keys={['↵ / esc  back']} />
     </Box>
   );
 
   return (
     <Box flexDirection="column" paddingLeft={2}>
-      <Box marginBottom={1}><Text bold color={C.yellow}>  ↺ Move Dock to built-in display?</Text></Box>
+      <Box marginBottom={1}><Text bold color={C.yellow}>  ↺ Unlock Dock and move to built-in display?</Text></Box>
       <Divider />
       <Box marginTop={1} paddingLeft={2}>
-        <Text color={C.muted}>Moves the Dock back to your built-in / primary screen.</Text>
+        <Text color={C.muted}>Stops any active edge-lock and moves Dock back to primary/built-in screen.</Text>
       </Box>
       <Box marginTop={2} paddingLeft={2}>
         <Text color={C.white}>Confirm?  </Text>
@@ -438,21 +607,48 @@ function ResetScreen({ onBack, onReset }) {
 
 // ─── STATUS SCREEN ───────────────────────────────────────────
 function StatusScreen({ onBack, pin }) {
-  useInput((_, key) => { if (key.escape || key.return) onBack(); });
+  const [status] = useState(() => getDockStatus());
+  const { exit } = useApp();
+  useInput((input, key) => {
+    if (key.escape || key.return) onBack();
+    if (input === 'q') exit();
+  });
+
+  const lockLabel = status.lockActive && status.lockState
+    ? `${status.lockState.displayName} (pid ${status.lockState.pid})`
+    : pin;
 
   return (
     <Box flexDirection="column" paddingLeft={2}>
       <Box marginBottom={1}><Text bold color={C.accent}>  ◎ Lock Dock Status</Text></Box>
       <Divider />
       <Box marginTop={1} paddingLeft={2}>
-        <Text color={C.muted}>Current setting:  </Text>
-        {pin
-          ? <Text color={C.green} bold>{pin}</Text>
+        <Text color={C.muted}>Lock status:     </Text>
+        {lockLabel
+          ? <Text color={C.green} bold>locked to {lockLabel}</Text>
           : <Text color={C.muted} italic>not pinned (follows cursor)</Text>
         }
       </Box>
+      <Box marginTop={1} paddingLeft={2}>
+        <Text color={C.muted}>Current Dock:    </Text>
+        {status.currentDockDisplayName
+          ? <Text color={C.white}>{status.currentDockDisplayName}</Text>
+          : <Text color={C.dim}>unknown (grant Accessibility to detect)</Text>
+        }
+      </Box>
+      <Box marginTop={1} paddingLeft={2}>
+        <Text color={C.muted}>Dock position:   </Text>
+        <Text color={C.white}>{status.dockPosition}</Text>
+      </Box>
+      <Box marginTop={1} paddingLeft={2}>
+        <Text color={C.muted}>Accessibility:   </Text>
+        {status.hasAccessibility
+          ? <Text color={C.green}>granted</Text>
+          : <Text color={C.yellow}>not granted (needed for locking)</Text>
+        }
+      </Box>
       <Box marginTop={1}><Divider /></Box>
-      <Keys keys={['↵ / esc  back']} />
+      <Keys keys={['↵ / esc  back', 'q quit']} />
     </Box>
   );
 }
@@ -470,4 +666,5 @@ function App() {
   return <HomeScreen onSelect={setScreen} pin={pin} />;
 }
 
-render(<App />);
+const instance = render(<App />);
+instance.waitUntilExit().then(() => process.exit(0));
