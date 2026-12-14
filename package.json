@@ -4,16 +4,23 @@
   "description": "Interactive TUI to lock the macOS Dock to a chosen monitor",
   "type": "module",
   "bin": {
-    "lock-dock": "bin/lock-dock.js"
+    "lock-dock": "bin/lock-dock.js",
+    "lock-dock-mcp": "bin/lock-dock-mcp.js"
   },
-  "engines": { "node": ">=18" },
+  "engines": {
+    "node": ">=18"
+  },
   "scripts": {
-    "build": "babel index.js -o dist/index.js && (command -v swiftc >/dev/null 2>&1 && swiftc -O -module-cache-path /tmp/swift-module-cache native/dock-helper.swift -o dist/dock-helper || true)",
-    "start": "node dist/index.js"
+    "build": "babel index.js -o dist/index.js && babel lib -d dist/lib && (command -v swiftc >/dev/null 2>&1 && swiftc -O -module-cache-path /tmp/swift-module-cache native/dock-helper.swift -o dist/dock-helper || true)",
+    "start": "node dist/index.js",
+    "mcp": "node dist/index.js mcp",
+    "test": "node --test test/*.test.js"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "ink": "^4.4.1",
-    "react": "^18.0.0"
+    "react": "^18.0.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@babel/cli": "^7.24.0",
