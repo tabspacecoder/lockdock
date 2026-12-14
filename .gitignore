@@ -1,1 +1,3 @@
 node_modules
+dist/dock-helper
+AGENTS.md
